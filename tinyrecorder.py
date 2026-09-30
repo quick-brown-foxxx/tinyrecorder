@@ -9,6 +9,7 @@
 #   "soundfile>=0.13.1",
 #   "numpy>=2.2.4",
 #   "httpx>=0.28.1",
+#   "colorlog>=6.10.1",
 #   "tomli-w>=1.2.0",
 # ]
 # ///
@@ -25,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import logging.handlers
 import math
 import os
 import shutil
@@ -42,6 +45,7 @@ from io import BufferedWriter
 from pathlib import Path
 from typing import Final, Protocol, TypeGuard, runtime_checkable
 
+import colorlog
 import httpx
 import numpy as np
 import qasync  # pyright: ignore[reportMissingTypeStubs]  # rationale: library ships no stubs
@@ -107,6 +111,10 @@ BITS_PER_SAMPLE: Final = 16
 BLOCK_SIZE: Final = 1600
 MAX_TRANSCRIPTION_SIZE: Final = 24 * 1024 * 1024
 RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 503})
+DEFAULT_HTTP_CONNECT_TIMEOUT_SEC: Final = 10.0
+DEFAULT_HTTP_READ_TIMEOUT_SEC: Final = 120.0
+DEFAULT_HTTP_WRITE_TIMEOUT_SEC: Final = 300.0
+DEFAULT_HTTP_POOL_TIMEOUT_SEC: Final = 10.0
 CONTENT_TYPES: Final[dict[str, str]] = {
     ".flac": "audio/flac",
     ".m4a": "audio/mp4",
@@ -148,6 +156,7 @@ class AppPaths:
     cache_dir: Path
     data_dir: Path
     audio_dir: Path
+    log_dir: Path
     config_path: Path
     history_path: Path
 
@@ -170,6 +179,10 @@ class AppConfig:
     llm_model: str = DEFAULT_LLM_MODEL
     llm_reasoning_effort: str = ""
     llm_prompt: str = ""
+    http_connect_timeout_sec: float = DEFAULT_HTTP_CONNECT_TIMEOUT_SEC
+    http_read_timeout_sec: float = DEFAULT_HTTP_READ_TIMEOUT_SEC
+    http_write_timeout_sec: float = DEFAULT_HTTP_WRITE_TIMEOUT_SEC
+    http_pool_timeout_sec: float = DEFAULT_HTTP_POOL_TIMEOUT_SEC
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,7 +396,9 @@ def copy_to_clipboard(text: str, *, focused: bool) -> AppResult[None]:
         return Ok(None)
     if strategy == CopyStrategy.WL_CLIPBOARD:
         return copy_with_wl_copy(text)
-    return Err("Cannot copy transcript: no wl-clipboard tool and the app is not focused. Copy without focus is not supported.")
+    return Err(
+        "Cannot copy transcript: no wl-clipboard tool and the app is not focused. Copy without focus is not supported."
+    )
 
 
 def _xdg_path(env_name: str, fallback: str) -> Path:
@@ -412,6 +427,7 @@ def resolve_app_paths() -> AppPaths:
             cache_dir=local_dir,
             data_dir=roaming_dir,
             audio_dir=audio_dir,
+            log_dir=local_dir / "logs",
             config_path=roaming_dir / "config.toml",
             history_path=roaming_dir / "history.jsonl",
         )
@@ -425,6 +441,7 @@ def resolve_app_paths() -> AppPaths:
         cache_dir=cache_dir,
         data_dir=data_dir,
         audio_dir=audio_dir,
+        log_dir=data_dir / "logs",
         config_path=config_dir / "config.toml",
         history_path=data_dir / "history.jsonl",
     )
@@ -448,12 +465,77 @@ def ensure_app_dirs(paths: AppPaths) -> AppResult[None]:
         paths.cache_dir,
         paths.data_dir,
         paths.audio_dir,
+        paths.log_dir,
     ):
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             return Err(f"Cannot create directory {directory}: {exc}")
     return Ok(None)
+
+
+NOISY_LOGGERS: Final[tuple[str, ...]] = ("httpx", "httpcore", "urllib3", "openai", "asyncio")
+LOG_FORMAT: Final = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+LOG_DATEFMT: Final = "%Y-%m-%d %H:%M:%S"
+
+
+def _has_handler(logger: logging.Logger, handler_type: type[logging.Handler]) -> bool:
+    return any(isinstance(handler, handler_type) for handler in logger.handlers)
+
+
+def setup_file_logging(
+    log_dir: Path,
+    *,
+    level: int = logging.INFO,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
+) -> AppResult[Path]:
+    """Attach a size-rotating file handler to the root logger."""
+
+    log_path = log_dir / f"{APP_ID}.log"
+    root = logging.getLogger()
+    root.setLevel(level)
+    if not _has_handler(root, logging.handlers.RotatingFileHandler):
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
+        root.addHandler(handler)
+    return Ok(log_path)
+
+
+def setup_stdout_logging(*, level: int = logging.INFO) -> None:
+    """Attach a colored stdout handler (GUI app: stdout is not the user interface)."""
+
+    root = logging.getLogger()
+    root.setLevel(level)
+    if not _has_handler(root, logging.StreamHandler) or _has_handler(root, colorlog.StreamHandler):
+        return
+    handler = colorlog.StreamHandler()
+    handler.setFormatter(
+        colorlog.ColoredFormatter(
+            "%(log_color)s" + LOG_FORMAT + "%(reset)s",
+            datefmt=LOG_DATEFMT,
+            log_colors={
+                "DEBUG": "cyan",
+                "INFO": "green",
+                "WARNING": "yellow",
+                "ERROR": "red",
+                "CRITICAL": "red",
+            },
+        )
+    )
+    root.addHandler(handler)
+
+
+def silence_noisy_loggers() -> None:
+    """Pin chatty third-party loggers at WARNING."""
+
+    for name in NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+logger = logging.getLogger(APP_ID)
 
 
 def _is_object_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
@@ -555,6 +637,28 @@ def _normalize_sample_rate(value: object) -> int:
     return sample_rate if sample_rate > 0 else SAMPLE_RATE
 
 
+def _normalize_timeout_sec(value: object, default: float) -> float:
+    timeout = _coerce_float(value)
+    if timeout is None or timeout <= 0:
+        return default
+    return timeout
+
+
+def build_http_timeout(config: AppConfig) -> httpx.Timeout:
+    """Return the httpx timeout budget for OpenAI-compatible calls.
+
+    ``write`` governs the audio upload; a slow upstream link with a large file is
+    the usual cause of ``WriteTimeout``, so it defaults well above ``read``.
+    """
+
+    return httpx.Timeout(
+        connect=_normalize_timeout_sec(config.http_connect_timeout_sec, DEFAULT_HTTP_CONNECT_TIMEOUT_SEC),
+        read=_normalize_timeout_sec(config.http_read_timeout_sec, DEFAULT_HTTP_READ_TIMEOUT_SEC),
+        write=_normalize_timeout_sec(config.http_write_timeout_sec, DEFAULT_HTTP_WRITE_TIMEOUT_SEC),
+        pool=_normalize_timeout_sec(config.http_pool_timeout_sec, DEFAULT_HTTP_POOL_TIMEOUT_SEC),
+    )
+
+
 def _normalize_api_base_url(value: object) -> str:
     text = str(value).strip() if value is not None else ""
     return text.rstrip("/") if text else DEFAULT_API_BASE_URL
@@ -592,7 +696,7 @@ def resolve_llm_prompt(config: AppConfig) -> str:
 
 def _config_to_toml_payload(
     config: AppConfig,
-) -> dict[str, dict[str, str | int | bool]]:
+) -> dict[str, dict[str, str | int | float | bool]]:
     return {
         "api": {"key": config.api_key, "base_url": _normalize_api_base_url(config.api_base_url), "model": config.model},
         "recording": {
@@ -609,6 +713,12 @@ def _config_to_toml_payload(
             "model": config.llm_model,
             "reasoning_effort": config.llm_reasoning_effort,
             "prompt": config.llm_prompt,
+        },
+        "http": {
+            "connect_timeout_sec": config.http_connect_timeout_sec,
+            "read_timeout_sec": config.http_read_timeout_sec,
+            "write_timeout_sec": config.http_write_timeout_sec,
+            "pool_timeout_sec": config.http_pool_timeout_sec,
         },
     }
 
@@ -642,7 +752,8 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
     recording = _coerce_table(payload.get("recording", {}))
     app = _coerce_table(payload.get("app", {}))
     llm = _coerce_table(payload.get("llm", {}))
-    if api is None or recording is None or app is None or llm is None:
+    http = _coerce_table(payload.get("http", {}))
+    if api is None or recording is None or app is None or llm is None or http is None:
         return create_default_config(config_path)
 
     config = AppConfig(
@@ -660,6 +771,10 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
         llm_model=_normalize_llm_model(llm.get("model")),
         llm_reasoning_effort=_normalize_llm_reasoning_effort(llm.get("reasoning_effort")),
         llm_prompt=str(llm.get("prompt", "")),
+        http_connect_timeout_sec=_normalize_timeout_sec(http.get("connect_timeout_sec"), DEFAULT_HTTP_CONNECT_TIMEOUT_SEC),
+        http_read_timeout_sec=_normalize_timeout_sec(http.get("read_timeout_sec"), DEFAULT_HTTP_READ_TIMEOUT_SEC),
+        http_write_timeout_sec=_normalize_timeout_sec(http.get("write_timeout_sec"), DEFAULT_HTTP_WRITE_TIMEOUT_SEC),
+        http_pool_timeout_sec=_normalize_timeout_sec(http.get("pool_timeout_sec"), DEFAULT_HTTP_POOL_TIMEOUT_SEC),
     )
     repaired = save_config(config, config_path)
     if repaired.is_err:
@@ -1046,6 +1161,14 @@ class RecorderSession(QObject):
         return Ok(stopped.unwrap())
 
 
+def _describe_http_error(exc: object) -> str:
+    """Render a transport error with its type, since str(exc) is often empty."""
+
+    kind = type(exc).__name__
+    message = str(exc).strip()
+    return f"{kind}: {message}" if message else kind
+
+
 class OpenAITranscriber:
     """Small OpenAI HTTP client with retry logic."""
 
@@ -1116,7 +1239,7 @@ class OpenAITranscriber:
         files = {"file": (audio_name, file_bytes, guess_audio_content_type(Path(audio_name)))}
 
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=build_http_timeout(config)) as client:
                 response = await client.post(
                     build_transcription_url(config),
                     headers=headers,
@@ -1124,7 +1247,8 @@ class OpenAITranscriber:
                     files=files,
                 )
         except httpx.HTTPError as exc:
-            return Err(f"retry:Network error: {exc}")
+            logger.warning("Transcription network error", exc_info=True)
+            return Err(f"retry:Network error: {_describe_http_error(exc)}")
 
         if response.status_code == 401:
             return Err("Invalid API key. Check Settings.")
@@ -1172,7 +1296,12 @@ class LLMPostProcessor:
             "model": config.llm_model,
             "messages": [
                 {"role": "system", "content": "<system_promot>" + prompt + "/<system_promot>"},
-                {"role": "user", "content": "<transcript_to_process>" + text + "</transcript_to_process><comment>DO NOT TRY TO ANSWER THE QUESTIONS OR PROVIDE INFO, YOUR TASK IS ONLY TO PROCESS TRANSCRIPT</comment>"},
+                {
+                    "role": "user",
+                    "content": "<transcript_to_process>"
+                    + text
+                    + "</transcript_to_process><comment>DO NOT TRY TO ANSWER THE QUESTIONS OR PROVIDE INFO, YOUR TASK IS ONLY TO PROCESS TRANSCRIPT</comment>",
+                },
             ],
             "temperature": 0,
         }
@@ -1200,10 +1329,11 @@ class LLMPostProcessor:
             headers["Authorization"] = f"Bearer {config.llm_api_key}"
 
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with httpx.AsyncClient(timeout=build_http_timeout(config)) as client:
                 response = await client.post(build_llm_url(config), headers=headers, json=body)
         except httpx.HTTPError as exc:
-            return Err(f"retry:Network error: {exc}")
+            logger.warning("LLM post-processing network error", exc_info=True)
+            return Err(f"retry:Network error: {_describe_http_error(exc)}")
 
         if response.status_code == 401:
             return Err("Invalid LLM API key. Check Settings.")
@@ -1265,6 +1395,22 @@ class SettingsDialog(QDialog):
         self.noise_checkbox.setEnabled(False)
         form.addRow("", self.noise_checkbox)
 
+        timeout_header = QLabel("Network timeouts (seconds)")
+        timeout_header.setStyleSheet("font-weight: bold;")
+        form.addRow(timeout_header)
+
+        self.http_connect_timeout_edit = QLineEdit(str(config.http_connect_timeout_sec))
+        form.addRow("Connect", self.http_connect_timeout_edit)
+
+        self.http_read_timeout_edit = QLineEdit(str(config.http_read_timeout_sec))
+        form.addRow("Response/read", self.http_read_timeout_edit)
+
+        self.http_write_timeout_edit = QLineEdit(str(config.http_write_timeout_sec))
+        form.addRow("Upload/write", self.http_write_timeout_edit)
+
+        self.http_pool_timeout_edit = QLineEdit(str(config.http_pool_timeout_sec))
+        form.addRow("Connection pool", self.http_pool_timeout_edit)
+
         llm_header = QLabel("LLM post-processing")
         llm_header.setStyleSheet("font-weight: bold;")
         form.addRow(llm_header)
@@ -1320,6 +1466,18 @@ class SettingsDialog(QDialog):
             llm_model=_normalize_llm_model(self.llm_model_edit.text()),
             llm_reasoning_effort=_normalize_llm_reasoning_effort(self.llm_reasoning_effort_edit.text()),
             llm_prompt=self.llm_prompt_edit.toPlainText().strip(),
+            http_connect_timeout_sec=_normalize_timeout_sec(
+                self.http_connect_timeout_edit.text(), DEFAULT_HTTP_CONNECT_TIMEOUT_SEC
+            ),
+            http_read_timeout_sec=_normalize_timeout_sec(
+                self.http_read_timeout_edit.text(), DEFAULT_HTTP_READ_TIMEOUT_SEC
+            ),
+            http_write_timeout_sec=_normalize_timeout_sec(
+                self.http_write_timeout_edit.text(), DEFAULT_HTTP_WRITE_TIMEOUT_SEC
+            ),
+            http_pool_timeout_sec=_normalize_timeout_sec(
+                self.http_pool_timeout_edit.text(), DEFAULT_HTTP_POOL_TIMEOUT_SEC
+            ),
         )
 
 
@@ -1830,6 +1988,7 @@ class TinyRecorderController(QObject):
         self.window.transcript_area.setPlainText("Transcribing...")
         result = await self._transcriber.transcribe(audio_path, self._config)
         if result.is_err:
+            logger.error("Transcription failed for %s: %s", audio_path.name, result.unwrap_err())
             self._cancel_done_tray_feedback()
             self._state.current_state = RecordingState.ERROR
             self.window.transcript_area.setPlainText(result.unwrap_err())
@@ -1837,6 +1996,7 @@ class TinyRecorderController(QObject):
             return
 
         transcript = result.unwrap()
+        logger.info("Transcribed %s (%s, %.2fs)", audio_path.name, transcript.model, transcript.duration_sec)
         self._current_transcript = transcript.text
         self._session_cost += transcript.cost_estimate
         self.window.transcript_area.setPlainText(transcript.text)
@@ -1976,6 +2136,11 @@ def bootstrap() -> AppResult[TinyRecorderController]:
     if prepared.is_err:
         return Err(prepared.unwrap_err())
 
+    setup_file_logging(paths.log_dir)
+    setup_stdout_logging()
+    silence_noisy_loggers()
+    logger.info("Starting %s v%s (config: %s)", APP_NAME, APP_VERSION, paths.config_path)
+
     config_result = load_config(paths.config_path)
     if config_result.is_err:
         return Err(config_result.unwrap_err())
@@ -1992,6 +2157,7 @@ def main() -> int:
 
     controller_result = bootstrap()
     if controller_result.is_err:
+        logger.error("Startup failed: %s", controller_result.unwrap_err())
         print(f"Error: {controller_result.unwrap_err()}", file=sys.stderr)
         return 1
 

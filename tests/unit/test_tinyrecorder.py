@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import wave
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import httpx
 import numpy as np
 import pytest
 from PySide6.QtGui import QGuiApplication
@@ -20,6 +22,9 @@ from rusty_results.prelude import Ok
 import tinyrecorder
 from tinyrecorder import (
     COMPLETION_SOUND_PATH,
+    DEFAULT_HTTP_POOL_TIMEOUT_SEC,
+    DEFAULT_HTTP_READ_TIMEOUT_SEC,
+    DEFAULT_HTTP_WRITE_TIMEOUT_SEC,
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_PROMPT,
     AppConfig,
@@ -145,6 +150,22 @@ def test_build_transcription_url_normalizes_trailing_slash() -> None:
     config = AppConfig(api_base_url="http://localhost:11434/v1/")
 
     assert build_transcription_url(config) == "http://localhost:11434/v1/audio/transcriptions"
+
+
+def test_build_http_timeout_uses_config_and_applies_defaults_for_invalid_values() -> None:
+    config = AppConfig(
+        http_connect_timeout_sec=3.0,
+        http_read_timeout_sec=0.0,
+        http_write_timeout_sec=-1.0,
+        http_pool_timeout_sec="nonsense",  # pyright: ignore[reportArgumentType]  # rationale: exercise invalid-config normalization
+    )
+
+    timeout = tinyrecorder.build_http_timeout(config)
+
+    assert timeout.connect == 3.0
+    assert timeout.read == DEFAULT_HTTP_READ_TIMEOUT_SEC
+    assert timeout.write == DEFAULT_HTTP_WRITE_TIMEOUT_SEC
+    assert timeout.pool == DEFAULT_HTTP_POOL_TIMEOUT_SEC
 
 
 def test_build_wav_header_contains_expected_markers() -> None:
@@ -338,6 +359,33 @@ async def test_transcriber_requires_api_key_for_default_api_base_url(tmp_path: P
 
     assert result.is_err
     assert result.unwrap_err() == "Missing API key. Open Settings and add one."
+
+
+def test_describe_http_error_keeps_type_when_message_is_empty() -> None:
+    assert tinyrecorder._describe_http_error(httpx.ConnectError("")) == "ConnectError"
+    assert tinyrecorder._describe_http_error(httpx.ReadError("boom")) == "ReadError: boom"
+
+
+def test_setup_file_logging_writes_rotating_log(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    previous_handlers = list(root.handlers)
+    previous_level = root.level
+    for handler in previous_handlers:
+        root.removeHandler(handler)
+    try:
+        result = tinyrecorder.setup_file_logging(tmp_path)
+        assert result.is_ok
+        logging.getLogger("tinyrecorder").info("hello-log-marker")
+        for handler in root.handlers:
+            handler.flush()
+        assert "hello-log-marker" in (tmp_path / "tinyrecorder.log").read_text(encoding="utf-8")
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in previous_handlers:
+            root.addHandler(handler)
+        root.setLevel(previous_level)
 
 
 def test_render_svg_icon_creates_non_null_icon(qapp: QApplication) -> None:
