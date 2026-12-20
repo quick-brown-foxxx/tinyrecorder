@@ -14,12 +14,11 @@ from typing import cast
 import httpx
 import numpy as np
 import pytest
+import tinyrecorder
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 from pytest_httpserver import HTTPServer
 from rusty_results.prelude import Ok
-
-import tinyrecorder
 from tinyrecorder import (
     COMPLETION_SOUND_PATH,
     DEFAULT_HTTP_POOL_TIMEOUT_SEC,
@@ -338,7 +337,7 @@ async def test_transcriber_uses_configured_api_base_url(httpserver: HTTPServer, 
     )
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"RIFF")
-    config = AppConfig(api_base_url=httpserver.url_for("/v1"))
+    config = AppConfig(trim_silence=False, api_base_url=httpserver.url_for("/v1"))
 
     assert config.api_key == ""
 
@@ -589,6 +588,7 @@ async def test_transcriber_runs_llm_postprocessing_when_enabled(
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"RIFF")
     config = AppConfig(
+        trim_silence=False,
         api_base_url=httpserver.url_for("/v1"),
         llm_enabled=True,
         llm_api_base_url=httpserver.url_for("/v1"),
@@ -616,6 +616,7 @@ async def test_transcriber_keeps_raw_text_and_warns_on_llm_failure(
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"RIFF")
     config = AppConfig(
+        trim_silence=False,
         api_base_url=httpserver.url_for("/v1"),
         llm_enabled=True,
         llm_api_base_url=httpserver.url_for("/v1"),
@@ -640,6 +641,7 @@ async def test_transcriber_skips_llm_postprocessing_when_disabled(
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"RIFF")
     config = AppConfig(
+        trim_silence=False,
         api_base_url=httpserver.url_for("/v1"),
         llm_enabled=False,
         llm_api_base_url=httpserver.url_for("/v1"),
@@ -804,3 +806,142 @@ def test_copy_to_clipboard_unfocused_without_wl_copy_returns_error(monkeypatch: 
     result = copy_to_clipboard("hello", focused=False)
 
     assert result.is_err
+
+
+def test_custom_stt_model_and_audio_options_round_trip(tmp_path: Path) -> None:
+    config = AppConfig(
+        model="vendor/custom-asr", models_path="/custom-models", trim_silence=False, llm_reasoning_effort="none"
+    )
+    path = tmp_path / "config.toml"
+    assert save_config(config, path).is_ok
+    loaded = load_config(path).unwrap()
+    assert loaded == config
+
+
+def test_trim_silent_gaps_preserves_speech_quiet_words_and_short_pauses() -> None:
+    rate = 16000
+    speech = np.full(rate, 2000, dtype=np.int16)
+    quiet = np.full(rate, 120, dtype=np.int16)
+    short_pause = np.zeros(rate // 2, dtype=np.int16)
+    samples = np.concatenate((speech, short_pause, quiet, np.zeros(rate * 3, dtype=np.int16), speech))
+    trimmed = tinyrecorder.trim_silent_gaps(samples)
+    expected = np.concatenate((speech, short_pause, quiet, np.zeros(9600, dtype=np.int16), speech))
+    np.testing.assert_array_equal(trimmed, expected)
+
+
+def test_trim_silent_gaps_preserves_unmeasured_tail() -> None:
+    samples = np.concatenate((np.zeros(32000, dtype=np.int16), np.full(100, 1500, dtype=np.int16)))
+    trimmed = tinyrecorder.trim_silent_gaps(samples)
+    np.testing.assert_array_equal(trimmed[-100:], samples[-100:])
+
+
+def test_prepare_audio_trims_without_modifying_source(tmp_path: Path) -> None:
+    if tinyrecorder.shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+    path = tmp_path / "recording.wav"
+    samples = np.concatenate(
+        (np.full(16000, 1000, dtype=np.int16), np.zeros(48000, dtype=np.int16), np.full(16000, 1000, dtype=np.int16))
+    )
+    original = build_wav_header(samples.nbytes, 16000, 1, 16) + samples.tobytes()
+    path.write_bytes(original)
+    result = tinyrecorder.prepare_audio_upload(path, trim_silence=True).unwrap()
+    assert path.read_bytes() == original
+    assert result.duration_sec == pytest.approx(2.6)
+    assert result.name == "recording_stt.wav"
+    assert len(result.data) < len(original)
+
+
+def test_prepare_audio_silence_returns_error_and_preserves_source(tmp_path: Path) -> None:
+    if tinyrecorder.shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is not installed")
+    path = tmp_path / "silence.wav"
+    original = build_wav_header(64000, 16000, 1, 16) + bytes(64000)
+    path.write_bytes(original)
+    result = tinyrecorder.prepare_audio_upload(path, trim_silence=True)
+    assert result.is_err
+    assert "No audible audio" in result.unwrap_err()
+    assert path.read_bytes() == original
+
+
+async def test_transcriber_requests_json_and_uses_provider_usage(httpserver: HTTPServer, tmp_path: Path) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json(
+        {"text": "Complete raw transcript.", "usage": {"seconds": 3.5, "cost": 0.0001}}
+    )
+    path = tmp_path / "sample.wav"
+    path.write_bytes(b"RIFF")
+    config = AppConfig(api_base_url=httpserver.url_for("/v1"), model="custom/transcribe", trim_silence=False)
+    result = (await OpenAITranscriber().transcribe(path, config)).unwrap()
+    request = httpserver.log[0][0]
+    assert request.form["response_format"] == "json"
+    assert result.raw_text == "Complete raw transcript."
+    assert result.duration_sec == 3.5
+    assert result.cost_estimate == 0.0001
+
+
+async def test_transcriber_json_response_uses_local_duration(httpserver: HTTPServer, tmp_path: Path) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json({"text": "Hello."})
+    path = tmp_path / "sample.wav"
+    path.write_bytes(build_wav_header(32000, 16000, 1, 16) + bytes(32000))
+    config = AppConfig(api_base_url=httpserver.url_for("/v1"), trim_silence=False)
+    result = (await OpenAITranscriber().transcribe(path, config)).unwrap()
+    assert result.duration_sec == 1.0
+
+
+async def test_model_discovery_filters_chat_models(httpserver: HTTPServer) -> None:
+    httpserver.expect_request("/v1/models", method="GET").respond_with_json(
+        {
+            "data": [
+                {"id": "whisper-large-v3"},
+                {"id": "llama-3"},
+                {"id": "tts-1"},
+                {"id": "custom-asr", "architecture": {"output_modalities": ["transcription"]}},
+                {"id": "typed-asr", "output_modalities": [{"type": "transcription"}]},
+            ]
+        }
+    )
+    config = AppConfig(api_base_url=httpserver.url_for("/v1"))
+    result = (await tinyrecorder.fetch_transcription_models(config)).unwrap()
+    assert result == ["whisper-large-v3", "custom-asr", "typed-asr"]
+
+
+async def test_model_discovery_custom_path_and_failure(httpserver: HTTPServer) -> None:
+    httpserver.expect_request("/v1/asr-models", method="GET").respond_with_json({"data": []})
+    config = AppConfig(api_base_url=httpserver.url_for("/v1"), models_path="/asr-models")
+    result = await tinyrecorder.fetch_transcription_models(config)
+    assert result.is_err
+    assert "manually" in result.unwrap_err()
+    assert tinyrecorder.build_models_url(AppConfig(api_base_url="https://openrouter.ai/api/v1")) == (
+        "https://openrouter.ai/api/v1/models?output_modalities=transcription"
+    )
+
+
+def test_history_preserves_raw_transcript_and_reads_old_entries(tmp_path: Path) -> None:
+    path = tmp_path / "history.jsonl"
+    entry = HistoryEntry("now", "source.wav", "Clean text.", "en", "custom/asr", 1, False, "raw text")
+    assert append_history_entry(path, entry).is_ok
+    assert load_history(path).unwrap()[0].raw_transcript == "raw text"
+    payload = tinyrecorder.asdict(entry)
+    del payload["raw_transcript"]
+    assert HistoryEntry.from_dict(payload).unwrap().raw_transcript == ""
+
+
+def test_settings_exposes_silence_trimming_and_discovery_path(qapp: QApplication, tmp_path: Path) -> None:
+    dialog = SettingsDialog(AppConfig(), tmp_path)
+    dialog.trim_silence_checkbox.setChecked(False)
+    dialog.models_path_edit.setText("/my-models")
+    config = dialog.updated_config()
+    assert not config.trim_silence
+    assert config.models_path == "/my-models"
+
+
+async def test_transcriber_rejects_error_body_with_http_200(httpserver: HTTPServer, tmp_path: Path) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json(
+        {"error": {"message": "Audio duration exceeds the model limit", "code": 400}}
+    )
+    path = tmp_path / "sample.wav"
+    path.write_bytes(b"RIFF")
+    result = await OpenAITranscriber().transcribe(
+        path, AppConfig(api_base_url=httpserver.url_for("/v1"), trim_silence=False)
+    )
+    assert result.is_err
+    assert "duration exceeds" in result.unwrap_err()

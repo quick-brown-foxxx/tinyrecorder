@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import wave
 from array import array
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -44,6 +45,7 @@ from enum import StrEnum
 from io import BufferedWriter
 from pathlib import Path
 from typing import Final, Protocol, TypeGuard, runtime_checkable
+from urllib.parse import urlsplit
 
 import colorlog
 import httpx
@@ -120,6 +122,8 @@ CONTENT_TYPES: Final[dict[str, str]] = {
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
     ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".webm": "audio/webm",
     ".wav": "audio/wav",
 }
 TRAY_NEUTRAL_COLOR: Final = "#eff0f1"
@@ -168,6 +172,8 @@ class AppConfig:
     api_key: str = ""
     api_base_url: str = DEFAULT_API_BASE_URL
     model: str = DEFAULT_MODEL
+    models_path: str = ""
+    trim_silence: bool = True
     language: str = DEFAULT_LANGUAGE
     noise_reduction: bool = False
     sample_rate: int = SAMPLE_RATE
@@ -196,6 +202,7 @@ class HistoryEntry:
     model: str
     duration_sec: float
     noise_reduction: bool
+    raw_transcript: str = ""
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> AppResult[HistoryEntry]:
@@ -221,6 +228,7 @@ class HistoryEntry:
                 model=model,
                 duration_sec=duration_sec,
                 noise_reduction=noise_reduction,
+                raw_transcript=str(payload.get("raw_transcript", "")),
             )
         )
 
@@ -235,6 +243,7 @@ class TranscriptionResult:
     model: str
     cost_estimate: float
     warning: str = ""
+    raw_text: str = ""
 
 
 class RecordingState(StrEnum):
@@ -612,7 +621,7 @@ def _coerce_float(value: object) -> float | None:
 
 def _normalize_model(value: object) -> str:
     text = str(value) if value is not None else DEFAULT_MODEL
-    return text if text in SUPPORTED_MODELS else DEFAULT_MODEL
+    return text.strip() if text.strip() else DEFAULT_MODEL
 
 
 def _normalize_llm_model(value: object) -> str:
@@ -670,6 +679,62 @@ def build_transcription_url(config: AppConfig) -> str:
     return f"{_normalize_api_base_url(config.api_base_url)}/audio/transcriptions"
 
 
+def build_models_url(config: AppConfig) -> str:
+    """Use OpenRouter's STT catalog or a configurable relative /models path."""
+
+    base = _normalize_api_base_url(config.api_base_url)
+    default_path = (
+        "/models?output_modalities=transcription" if urlsplit(base).hostname == "openrouter.ai" else "/models"
+    )
+    return base + "/" + (config.models_path.strip() or default_path).lstrip("/")
+
+
+def fallback_transcription_models(config: AppConfig) -> list[str]:
+    """Keep manual model entry usable when discovery is unavailable."""
+
+    host = urlsplit(config.api_base_url).hostname
+    if host == "api.groq.com":
+        return ["whisper-large-v3", "whisper-large-v3-turbo"]
+    if host == "api.openai.com":
+        return list(SUPPORTED_MODELS)
+    return [config.model]
+
+
+async def fetch_transcription_models(config: AppConfig) -> AppResult[list[str]]:
+    """Discover STT models without offering unrelated chat or TTS models."""
+
+    headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key.strip() else {}
+    try:
+        async with httpx.AsyncClient(timeout=build_http_timeout(config)) as client:
+            response = await client.get(build_models_url(config), headers=headers)
+        if response.status_code >= 400:
+            return Err(f"Model discovery failed: HTTP {response.status_code}. Enter a model ID manually.")
+        payload = _coerce_table(_load_response_json(response))
+    except (httpx.HTTPError, ValueError) as exc:
+        return Err(f"Model discovery failed: {exc}. Enter a model ID manually.")
+    entries = _coerce_object_sequence(payload.get("data")) if payload is not None else None
+    if entries is None:
+        return Err("Invalid model catalog. Enter a model ID manually.")
+    models: list[str] = []
+    for entry in entries:
+        model = _coerce_table(entry)
+        if model is None or not isinstance(model.get("id"), str):
+            continue
+        model_id = str(model["id"])
+        architecture = _coerce_table(model.get("architecture", {})) or {}
+        modalities = model.get("output_modalities", architecture.get("output_modalities", []))
+        outputs = _coerce_object_sequence(modalities) or []
+        typed_outputs = [table.get("type") for item in outputs if (table := _coerce_table(item)) is not None]
+        if "transcription" in outputs or "transcription" in typed_outputs:
+            models.append(model_id)
+        elif not outputs and ("whisper" in model_id.lower() or "transcribe" in model_id.lower()):
+            # Generic /models endpoints often omit capabilities; custom IDs remain editable.
+            models.append(model_id)
+    if not models:
+        return Err("No identifiable STT models in catalog. Enter a model ID manually.")
+    return Ok(list(dict.fromkeys(models)))
+
+
 def build_llm_url(config: AppConfig) -> str:
     """Return the OpenAI-compatible chat completions endpoint for this config."""
 
@@ -698,10 +763,16 @@ def _config_to_toml_payload(
     config: AppConfig,
 ) -> dict[str, dict[str, str | int | float | bool]]:
     return {
-        "api": {"key": config.api_key, "base_url": _normalize_api_base_url(config.api_base_url), "model": config.model},
+        "api": {
+            "key": config.api_key,
+            "base_url": _normalize_api_base_url(config.api_base_url),
+            "model": config.model,
+            "models_path": config.models_path,
+        },
         "recording": {
             "language": config.language,
             "noise_reduction": config.noise_reduction,
+            "trim_silence": config.trim_silence,
             "sample_rate": config.sample_rate,
             "device": config.device,
         },
@@ -760,6 +831,8 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
         api_key=str(api.get("key", "")),
         api_base_url=_normalize_api_base_url(api.get("base_url")),
         model=_normalize_model(api.get("model")),
+        models_path=str(api.get("models_path", "")),
+        trim_silence=bool(recording.get("trim_silence", True)),
         language=_normalize_language(recording.get("language")),
         noise_reduction=bool(recording.get("noise_reduction", False)),
         sample_rate=_normalize_sample_rate(recording.get("sample_rate")),
@@ -771,7 +844,9 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
         llm_model=_normalize_llm_model(llm.get("model")),
         llm_reasoning_effort=_normalize_llm_reasoning_effort(llm.get("reasoning_effort")),
         llm_prompt=str(llm.get("prompt", "")),
-        http_connect_timeout_sec=_normalize_timeout_sec(http.get("connect_timeout_sec"), DEFAULT_HTTP_CONNECT_TIMEOUT_SEC),
+        http_connect_timeout_sec=_normalize_timeout_sec(
+            http.get("connect_timeout_sec"), DEFAULT_HTTP_CONNECT_TIMEOUT_SEC
+        ),
         http_read_timeout_sec=_normalize_timeout_sec(http.get("read_timeout_sec"), DEFAULT_HTTP_READ_TIMEOUT_SEC),
         http_write_timeout_sec=_normalize_timeout_sec(http.get("write_timeout_sec"), DEFAULT_HTTP_WRITE_TIMEOUT_SEC),
         http_pool_timeout_sec=_normalize_timeout_sec(http.get("pool_timeout_sec"), DEFAULT_HTTP_POOL_TIMEOUT_SEC),
@@ -896,8 +971,98 @@ def compute_rms(chunk: np.ndarray) -> float:
 def estimate_cost(duration_sec: float, model: str) -> float:
     """Estimate cost based on model and audio duration."""
 
-    price_per_minute = MODEL_PRICES_PER_MINUTE.get(model, MODEL_PRICES_PER_MINUTE[DEFAULT_MODEL])
+    price_per_minute = MODEL_PRICES_PER_MINUTE.get(model, 0.0)
     return price_per_minute * max(duration_sec, 0.0) / 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAudio:
+    """Upload payload; the original recording remains untouched."""
+
+    name: str
+    data: bytes
+    duration_sec: float
+
+
+def trim_silent_gaps(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Remove only >=1s gaps below -50 dBFS, retaining 300ms around speech."""
+
+    frame_size = max(1, sample_rate // 50)
+    frame_count = samples.size // frame_size
+    if not frame_count:
+        return samples
+    frames = samples[: frame_count * frame_size].reshape(-1, frame_size).astype(np.float64)
+    levels = np.sqrt(np.mean(frames * frames, axis=1)) / 32768.0
+    silent = levels < 10 ** (-50 / 20)
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], silent, [False])).astype(np.int8)))
+    pieces: list[np.ndarray] = []
+    position = 0
+    for start_frame, end_frame in edges.reshape(-1, 2):
+        if end_frame - start_frame < 50:
+            continue
+        start = 0 if start_frame == 0 else int(start_frame + 15) * frame_size
+        # Preserve the unmeasured tail, which may contain speech.
+        end = int(end_frame - 15) * frame_size
+        if end > start:
+            pieces.append(samples[position:start])
+            position = end
+    if not pieces:
+        return samples
+    pieces.append(samples[position:])
+    return np.concatenate(pieces)
+
+
+def prepare_audio_upload(audio_path: Path, *, trim_silence: bool) -> AppResult[PreparedAudio]:
+    """Decode imported formats with FFmpeg; keep all source files unchanged."""
+
+    try:
+        if not audio_path.is_file():
+            return Err(f"Audio file not found: {audio_path}")
+        if not trim_silence:
+            if audio_path.stat().st_size > MAX_TRANSCRIPTION_SIZE:
+                return Err("Audio file is too large. Enable silence trimming or split the recording.")
+            duration = 0.0
+            with contextlib.suppress(wave.Error, EOFError), wave.open(str(audio_path), "rb") as reader:
+                duration = reader.getnframes() / reader.getframerate()
+            return Ok(PreparedAudio(audio_path.name, audio_path.read_bytes(), duration))
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            return Err("Silence trimming requires FFmpeg. Install it or disable trimming in Settings.")
+        decoded = subprocess.run(  # noqa: S603  # trusted local binary, no shell
+            [
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                str(audio_path),
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if decoded.returncode:
+            return Err(f"Cannot decode audio: {decoded.stderr.decode(errors='replace')[:200]}")
+        samples = np.frombuffer(decoded.stdout, dtype="<i2")
+        samples = trim_silent_gaps(samples)
+        if samples.size < SAMPLE_RATE // 2 or not np.any(samples):
+            return Err("No audible audio remains after silence trimming. Original file preserved.")
+        duration = samples.size / SAMPLE_RATE
+        pcm = samples.tobytes()
+        data = build_wav_header(len(pcm), SAMPLE_RATE, CHANNELS, BITS_PER_SAMPLE) + pcm
+        if len(data) > MAX_TRANSCRIPTION_SIZE:
+            return Err("Audio is still too large after trimming. Split the recording into smaller files.")
+        logger.info("Prepared %s for STT: %.2fs, %d bytes", audio_path.name, duration, len(data))
+        return Ok(PreparedAudio(audio_path.stem + "_stt.wav", data, duration))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return Err(f"Cannot prepare audio: {exc}")
 
 
 def copy_into_cache(source_path: Path, audio_dir: Path) -> AppResult[Path]:
@@ -1175,15 +1340,26 @@ class OpenAITranscriber:
     async def transcribe(self, audio_path: Path, config: AppConfig) -> AppResult[TranscriptionResult]:
         if not can_transcribe_with_config(config):
             return Err("Missing API key. Open Settings and add one.")
-        prepared_audio = self._prepare_audio_request(audio_path)
+        prepared_audio = await asyncio.to_thread(prepare_audio_upload, audio_path, trim_silence=config.trim_silence)
         if prepared_audio.is_err:
             return Err(prepared_audio.unwrap_err())
-        file_bytes = prepared_audio.unwrap()
+        audio = prepared_audio.unwrap()
 
         attempt = 0
         while attempt < 3:
             attempt += 1
-            result = await self._attempt_transcription(audio_path.name, file_bytes, config)
+            result = await self._attempt_transcription(audio.name, audio.data, config)
+            if result.is_ok and result.unwrap().duration_sec <= 0 and audio.duration_sec > 0:
+                transcript = result.unwrap()
+                result = Ok(
+                    replace(
+                        transcript,
+                        duration_sec=audio.duration_sec,
+                        cost_estimate=estimate_cost(audio.duration_sec, config.model)
+                        if not transcript.cost_estimate
+                        else transcript.cost_estimate,
+                    )
+                )
             if result.is_ok:
                 if not config.llm_enabled:
                     return result
@@ -1209,16 +1385,6 @@ class OpenAITranscriber:
         warning = f"LLM post-processing failed: {postprocess_result.unwrap_err()}. Showing raw transcript."
         return Ok(replace(transcript, warning=warning))
 
-    def _prepare_audio_request(self, audio_path: Path) -> AppResult[bytes]:
-        try:
-            if not audio_path.exists():
-                return Err(f"Audio file not found: {audio_path}")
-            if audio_path.stat().st_size > MAX_TRANSCRIPTION_SIZE:
-                return Err("Audio file is too large for v0.0.1. Compression and chunking are deferred.")
-            return Ok(audio_path.read_bytes())
-        except OSError as exc:
-            return Err(f"Cannot read audio file: {exc}")
-
     async def _attempt_transcription(
         self,
         audio_name: str,
@@ -1228,7 +1394,7 @@ class OpenAITranscriber:
 
         data: dict[str, str] = {
             "model": config.model,
-            "response_format": "verbose_json",
+            "response_format": "json",
         }
         if config.language != "auto":
             data["language"] = config.language
@@ -1265,11 +1431,18 @@ class OpenAITranscriber:
         if payload is None:
             return Err("Invalid OpenAI response shape")
 
-        text = str(payload.get("text", "")).strip()
+        if "error" in payload:
+            return Err(f"Transcription provider error: {str(payload['error'])[:200]}")
+        raw_text = payload.get("text")
+        if not isinstance(raw_text, str):
+            return Err("Invalid transcription response: missing text string")
+        text = raw_text.strip()
         if not text:
             return Err("OpenAI returned an empty transcript")
         language = str(payload.get("language", config.language if config.language != "auto" else "auto"))
-        duration_value = _coerce_float(payload.get("duration", 0.0))
+        usage = _coerce_table(payload.get("usage", {})) or {}
+        duration_value = _coerce_float(payload.get("duration", usage.get("seconds", 0.0)))
+        actual_cost = _coerce_float(usage.get("cost"))
         duration_sec = duration_value if duration_value is not None else 0.0
         return Ok(
             TranscriptionResult(
@@ -1277,7 +1450,8 @@ class OpenAITranscriber:
                 language=language,
                 duration_sec=duration_sec,
                 model=config.model,
-                cost_estimate=estimate_cost(duration_sec, config.model),
+                cost_estimate=actual_cost if actual_cost is not None else estimate_cost(duration_sec, config.model),
+                raw_text=text,
             )
         )
 
@@ -1386,6 +1560,14 @@ class SettingsDialog(QDialog):
         self.api_base_url_edit.setPlaceholderText(DEFAULT_API_BASE_URL)
         form.addRow("API base URL", self.api_base_url_edit)
 
+        self.models_path_edit = QLineEdit(config.models_path)
+        self.models_path_edit.setPlaceholderText("Automatic (or /models)")
+        form.addRow("Model catalog path", self.models_path_edit)
+
+        self.trim_silence_checkbox = QCheckBox("Trim silent gaps before upload (requires FFmpeg)")
+        self.trim_silence_checkbox.setChecked(config.trim_silence)
+        form.addRow("", self.trim_silence_checkbox)
+
         self.auto_copy_checkbox = QCheckBox("Copy transcript to clipboard automatically")
         self.auto_copy_checkbox.setChecked(config.auto_copy)
         form.addRow("", self.auto_copy_checkbox)
@@ -1460,6 +1642,8 @@ class SettingsDialog(QDialog):
             self._config,
             api_key=self.api_key_edit.text().strip(),
             api_base_url=_normalize_api_base_url(self.api_base_url_edit.text()),
+            models_path=self.models_path_edit.text().strip(),
+            trim_silence=self.trim_silence_checkbox.isChecked(),
             auto_copy=self.auto_copy_checkbox.isChecked(),
             llm_api_key=self.llm_api_key_edit.text().strip(),
             llm_api_base_url=_normalize_api_base_url(self.llm_api_base_url_edit.text()),
@@ -1555,13 +1739,23 @@ class MainWindow(QMainWindow):
         self.device_combo = QComboBox()
         self.language_combo = QComboBox()
         self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.currentTextChanged.connect(self.model_combo.setToolTip)
+        self.refresh_models_button = QToolButton()
+        self.refresh_models_button.setText("↻")
+        self.refresh_models_button.setToolTip("Fetch available STT models from the configured provider")
+        self.refresh_models_button.setAccessibleName("Refresh transcription models")
         self.settings_button = QToolButton()
         self.settings_button.setText("Settings")
         top_row.addWidget(self.device_combo, 2)
         top_row.addWidget(self.language_combo, 1)
-        top_row.addWidget(self.model_combo, 2)
         top_row.addWidget(self.settings_button)
         layout.addLayout(top_row)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.refresh_models_button)
+        layout.addLayout(model_row)
 
         self.level_bar = QProgressBar()
         self.level_bar.setRange(0, 100)
@@ -1698,7 +1892,8 @@ class TinyRecorderController(QObject):
 
         self.window = MainWindow()
         self.window.language_combo.addItems(list(SUPPORTED_LANGUAGES))
-        self.window.model_combo.addItems(list(SUPPORTED_MODELS))
+        self.window.model_combo.addItems(fallback_transcription_models(config))
+        self._models_task: asyncio.Task[None] | None = None
 
         self._recorder.level_changed.connect(self.window.set_level)
         self.window.record_button.clicked.connect(self.on_record_clicked)
@@ -1708,9 +1903,15 @@ class TinyRecorderController(QObject):
         self.window.retry_button.clicked.connect(self.on_retry_clicked)
         self.window.history_button.clicked.connect(self.show_history)
         self.window.settings_button.clicked.connect(self.show_settings)
+        self.window.refresh_models_button.clicked.connect(self.on_refresh_models_clicked)
         self.window.quit_requested.connect(self.quit)
         self.window.language_combo.currentTextChanged.connect(self._on_language_changed)
-        self.window.model_combo.currentTextChanged.connect(self._on_model_changed)
+        self.window.model_combo.activated.connect(
+            lambda _index: self._on_model_changed(self.window.model_combo.currentText())
+        )
+        model_editor = self.window.model_combo.lineEdit()
+        if model_editor is not None:
+            model_editor.editingFinished.connect(lambda: self._on_model_changed(self.window.model_combo.currentText()))
         self.window.device_combo.currentTextChanged.connect(self._on_device_changed)
         self.window.llm_postprocess_checkbox.toggled.connect(self._on_llm_postprocess_toggled)
 
@@ -1757,6 +1958,34 @@ class TinyRecorderController(QObject):
         settings_action.triggered.connect(self.show_settings)
         quit_action.triggered.connect(self.quit)
         return menu
+
+    def on_refresh_models_clicked(self) -> None:
+        if self._models_task is None or self._models_task.done():
+            self._models_task = asyncio.get_event_loop().create_task(self.refresh_models())
+
+    async def refresh_models(self) -> None:
+        config = self._config
+        self.window.refresh_models_button.setEnabled(False)
+        try:
+            result = await fetch_transcription_models(config)
+            if (
+                config.api_base_url != self._config.api_base_url
+                or config.api_key != self._config.api_key
+                or config.models_path != self._config.models_path
+            ):
+                return
+            if result.is_err:
+                self.window.statusBar().showMessage(result.unwrap_err(), 15000)
+                return
+            combo = self.window.model_combo
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(result.unwrap())
+            combo.setCurrentText(self._config.model)
+            combo.blockSignals(False)
+            self.window.statusBar().showMessage(f"Loaded {combo.count()} STT models", 5000)
+        finally:
+            self.window.refresh_models_button.setEnabled(True)
 
     def _apply_config_to_ui(self) -> None:
         self.window.language_combo.setCurrentText(self._config.language)
@@ -1951,7 +2180,7 @@ class TinyRecorderController(QObject):
             self.window,
             "Import audio",
             str(Path.home()),
-            "Audio Files (*.wav *.mp3 *.m4a *.flac *.ogg);;All Files (*)",
+            "Audio Files (*.wav *.mp3 *.m4a *.flac *.ogg *.opus *.webm);;All Files (*)",
         )
         if not selected:
             return
@@ -2019,6 +2248,7 @@ class TinyRecorderController(QObject):
             model=transcript.model,
             duration_sec=transcript.duration_sec,
             noise_reduction=self._config.noise_reduction,
+            raw_transcript=transcript.raw_text,
         )
         appended = append_history_entry(self._paths.history_path, history_entry)
         if appended.is_ok:
@@ -2052,6 +2282,12 @@ class TinyRecorderController(QObject):
             self._show_error(saved.unwrap_err())
             return
         self._config = updated
+        self.window.model_combo.blockSignals(True)
+        self.window.model_combo.clear()
+        self.window.model_combo.addItems(fallback_transcription_models(updated))
+        self.window.model_combo.setCurrentText(updated.model)
+        self.window.model_combo.blockSignals(False)
+        self.on_refresh_models_clicked()
         self.refresh_ui()
 
     def show_history(self) -> None:
@@ -2175,6 +2411,7 @@ def main() -> int:
     timer.start(200)
     timer.timeout.connect(lambda: None)
 
+    loop.call_soon(controller.on_refresh_models_clicked)
     controller.show()
     if not controller.can_transcribe():
         controller.show_settings()
