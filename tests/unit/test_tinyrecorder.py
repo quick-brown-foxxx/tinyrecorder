@@ -945,3 +945,93 @@ async def test_transcriber_rejects_error_body_with_http_200(httpserver: HTTPServ
     )
     assert result.is_err
     assert "duration exceeds" in result.unwrap_err()
+
+
+def _write_cli_test_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_url: str) -> None:
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    config = AppConfig(api_key="sk-test", api_base_url=base_url, trim_silence=False)
+    assert save_config(config, config_home / "tinyrecorder" / "config.toml").is_ok
+
+
+def test_cli_transcribe_stdout_uses_saved_config_without_gui(
+    httpserver: HTTPServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json({"text": "Hello CLI."})
+    _write_cli_test_config(tmp_path, monkeypatch, httpserver.url_for("/v1"))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(build_wav_header(0, 16000, 1, 16))
+    monkeypatch.setattr(tinyrecorder, "create_application", lambda: pytest.fail("GUI must not start"))
+
+    exit_code = tinyrecorder.main(["transcribe", str(audio)])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out.strip() == "Hello CLI."
+
+
+def test_cli_transcribe_writes_output_file_and_accepts_input_flag(
+    httpserver: HTTPServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json({"text": "Saved transcript."})
+    _write_cli_test_config(tmp_path, monkeypatch, httpserver.url_for("/v1"))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(build_wav_header(0, 16000, 1, 16))
+    output = tmp_path / "out" / "transcript.txt"
+    monkeypatch.setattr(tinyrecorder, "create_application", lambda: pytest.fail("GUI must not start"))
+
+    exit_code = tinyrecorder.main(["transcribe", "--input", str(audio), "--output", str(output)])
+
+    assert exit_code == 0
+    assert output.read_text(encoding="utf-8") == "Saved transcript.\n"
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_transcribe_copies_to_clipboard_without_qt(
+    httpserver: HTTPServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json({"text": "Clipboard text."})
+    _write_cli_test_config(tmp_path, monkeypatch, httpserver.url_for("/v1"))
+    audio = tmp_path / "sample.wav"
+    audio.write_bytes(build_wav_header(0, 16000, 1, 16))
+    copied: list[str] = []
+
+    def fake_copy(text: str) -> tinyrecorder.AppResult[None]:
+        copied.append(text)
+        return Ok(None)
+
+    monkeypatch.setattr(tinyrecorder, "copy_with_wl_copy", fake_copy)
+    monkeypatch.setattr(tinyrecorder, "create_application", lambda: pytest.fail("GUI must not start"))
+
+    exit_code = tinyrecorder.main(["transcribe", str(audio), "--clipboard"])
+
+    assert exit_code == 0
+    assert copied == ["Clipboard text."]
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_missing_config_reports_error_without_creating_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    exit_code = tinyrecorder.main(["transcribe", str(tmp_path / "missing.wav")])
+
+    assert exit_code == 1
+    assert "Missing API key" in capsys.readouterr().err
+    assert not (config_home / "tinyrecorder" / "config.toml").exists()

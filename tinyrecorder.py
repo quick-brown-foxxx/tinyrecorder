@@ -23,6 +23,7 @@ optional LLM punctuation post-processing, TOML config, and JSONL history.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import json
@@ -804,20 +805,20 @@ def create_default_config(config_path: Path) -> AppResult[AppConfig]:
     return Ok(config)
 
 
-def load_config(config_path: Path) -> AppResult[AppConfig]:
+def load_config(config_path: Path, *, persist: bool = True) -> AppResult[AppConfig]:
     """Load config, recreating defaults for missing or corrupt files."""
 
     if not config_path.exists():
-        return create_default_config(config_path)
+        return create_default_config(config_path) if persist else Ok(AppConfig())
 
     try:
         payload_obj = _load_toml_object(config_path.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, OSError):
-        return create_default_config(config_path)
+        return create_default_config(config_path) if persist else Ok(AppConfig())
 
     payload = _coerce_table(payload_obj)
     if payload is None:
-        return create_default_config(config_path)
+        return create_default_config(config_path) if persist else Ok(AppConfig())
 
     api = _coerce_table(payload.get("api", {}))
     recording = _coerce_table(payload.get("recording", {}))
@@ -825,7 +826,7 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
     llm = _coerce_table(payload.get("llm", {}))
     http = _coerce_table(payload.get("http", {}))
     if api is None or recording is None or app is None or llm is None or http is None:
-        return create_default_config(config_path)
+        return create_default_config(config_path) if persist else Ok(AppConfig())
 
     config = AppConfig(
         api_key=str(api.get("key", "")),
@@ -851,9 +852,10 @@ def load_config(config_path: Path) -> AppResult[AppConfig]:
         http_write_timeout_sec=_normalize_timeout_sec(http.get("write_timeout_sec"), DEFAULT_HTTP_WRITE_TIMEOUT_SEC),
         http_pool_timeout_sec=_normalize_timeout_sec(http.get("pool_timeout_sec"), DEFAULT_HTTP_POOL_TIMEOUT_SEC),
     )
-    repaired = save_config(config, config_path)
-    if repaired.is_err:
-        return Err(repaired.unwrap_err())
+    if persist:
+        repaired = save_config(config, config_path)
+        if repaired.is_err:
+            return Err(repaired.unwrap_err())
     return Ok(config)
 
 
@@ -2329,6 +2331,160 @@ class TinyRecorderController(QObject):
         self._app.quit()
 
 
+@dataclass(frozen=True, slots=True)
+class CliTranscribeOptions:
+    """Operational CLI switches; provider settings still come from GUI config."""
+
+    audio_paths: tuple[Path, ...]
+    to_stdout: bool
+    to_clipboard: bool
+    output_path: Path | None
+    no_llm: bool
+
+
+class _CliNamespace(argparse.Namespace):
+    """Typed argparse namespace for the transcribe command."""
+
+    command: str
+    audio: list[Path]
+    inputs: list[Path]
+    stdout: bool
+    clipboard: bool
+    output: Path | None
+    no_llm: bool
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.command = ""
+        self.audio = []
+        self.inputs = []
+        self.stdout = False
+        self.clipboard = False
+        self.output = None
+        self.no_llm = False
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser without touching Qt or application directories."""
+
+    parser = argparse.ArgumentParser(
+        prog=APP_ID,
+        description=f"{APP_NAME}: transcribe audio files using settings saved in the GUI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    transcribe = subparsers.add_parser(
+        "transcribe",
+        help="Transcribe audio file(s) using the settings saved by the GUI",
+    )
+    transcribe.add_argument("audio", nargs="*", type=Path, metavar="AUDIO", help="Audio file(s) to transcribe")
+    transcribe.add_argument(
+        "-i",
+        "--input",
+        dest="inputs",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="AUDIO",
+        help="Audio file to transcribe (repeatable; same as positional AUDIO)",
+    )
+    transcribe.add_argument("--stdout", action="store_true", help="Print transcript to stdout (default)")
+    transcribe.add_argument("--clipboard", action="store_true", help="Copy transcript to clipboard using wl-copy")
+    transcribe.add_argument("-o", "--output", type=Path, metavar="FILE", help="Write transcript to FILE")
+    transcribe.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Skip configured LLM post-processing for this run",
+    )
+    return parser
+
+
+def parse_cli_transcribe_options(argv: list[str]) -> CliTranscribeOptions:
+    """Validate CLI invocation and convert argparse values into typed options."""
+
+    parser = build_cli_parser()
+    namespace = _CliNamespace()
+    _ = parser.parse_args(argv, namespace=namespace)
+    if namespace.command != "transcribe":
+        raise ValueError(f"Unsupported command: {namespace.command}")
+    audio_paths = tuple(namespace.audio) + tuple(namespace.inputs)
+    if not audio_paths:
+        parser.error("Provide at least one audio file as AUDIO or with --input.")
+    return CliTranscribeOptions(
+        audio_paths=audio_paths,
+        to_stdout=namespace.stdout,
+        to_clipboard=namespace.clipboard,
+        output_path=namespace.output,
+        no_llm=namespace.no_llm,
+    )
+
+
+async def transcribe_cli_files(audio_paths: tuple[Path, ...], config: AppConfig) -> AppResult[list[str]]:
+    """Transcribe audio files in order using the same core as the GUI."""
+
+    transcriber = OpenAITranscriber()
+    transcripts: list[str] = []
+    for audio_path in audio_paths:
+        valid = is_supported_audio_path(audio_path)
+        if valid.is_err:
+            return Err(valid.unwrap_err())
+        result = await transcriber.transcribe(audio_path, config)
+        if result.is_err:
+            return Err(result.unwrap_err())
+        transcript = result.unwrap()
+        if transcript.warning:
+            print(f"Warning: {transcript.warning}", file=sys.stderr)
+        transcripts.append(transcript.text)
+    return Ok(transcripts)
+
+
+def write_cli_output(transcripts: list[str], options: CliTranscribeOptions) -> AppResult[None]:
+    """Send transcripts to the requested outputs without using Qt."""
+
+    text = "\n".join(transcripts)
+    write_stdout = options.to_stdout or not (options.to_clipboard or options.output_path is not None)
+    if options.to_clipboard:
+        copied = copy_with_wl_copy(text)
+        if copied.is_err:
+            return Err(copied.unwrap_err())
+    if options.output_path is not None:
+        prepared = ensure_parent_dir(options.output_path)
+        if prepared.is_err:
+            return Err(prepared.unwrap_err())
+        try:
+            options.output_path.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            return Err(f"Cannot write output file: {exc}")
+    if write_stdout:
+        print(text)
+    return Ok(None)
+
+
+def run_cli(argv: list[str]) -> int:
+    """Run read-only CLI mode; never create QApplication or modify GUI state."""
+
+    options = parse_cli_transcribe_options(argv)
+    paths = resolve_app_paths()
+    config_result = load_config(paths.config_path, persist=False)
+    if config_result.is_err:
+        print(f"Error: {config_result.unwrap_err()}", file=sys.stderr)
+        return 1
+    config = config_result.unwrap()
+    if not can_transcribe_with_config(config):
+        print("Error: Missing API key. Open Settings in the GUI and add one.", file=sys.stderr)
+        return 1
+    if options.no_llm:
+        config = replace(config, llm_enabled=False)
+    result = asyncio.run(transcribe_cli_files(options.audio_paths, config))
+    if result.is_err:
+        print(f"Error: {result.unwrap_err()}", file=sys.stderr)
+        return 1
+    written = write_cli_output(result.unwrap(), options)
+    if written.is_err:
+        print(f"Error: {written.unwrap_err()}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_stylesheet() -> str:
     """Place styles here"""
 
@@ -2386,7 +2542,7 @@ def bootstrap() -> AppResult[TinyRecorderController]:
     return Ok(controller)
 
 
-def main() -> int:
+def run_gui() -> int:
     """Run the Qt app under qasync."""
 
     configure_platform_environment()
@@ -2419,6 +2575,15 @@ def main() -> int:
     with loop:
         loop.run_forever()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch to CLI when arguments are given, otherwise start the GUI."""
+
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        return run_gui()
+    return run_cli(args)
 
 
 if __name__ == "__main__":
