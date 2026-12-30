@@ -350,6 +350,21 @@ async def test_transcriber_uses_configured_api_base_url(httpserver: HTTPServer, 
 
 
 @pytest.mark.asyncio
+async def test_transcriber_sanitizes_non_ascii_upload_filename(httpserver: HTTPServer, tmp_path: Path) -> None:
+    httpserver.expect_request("/v1/audio/transcriptions", method="POST").respond_with_json({"text": "ok"})
+    audio_path = tmp_path / "евангелие 1.m4a"
+    audio_path.write_bytes(b"audio")
+    config = AppConfig(api_key="sk-test", api_base_url=httpserver.url_for("/v1"), trim_silence=False)
+
+    result = await OpenAITranscriber().transcribe(audio_path, config)
+
+    assert result.is_ok
+    body = httpserver.log[0][0].get_data()
+    disposition = body.split(b'name="file"', 1)[1].split(b"\r\n", 1)[0]
+    assert disposition == b'; filename="1.m4a"'
+
+
+@pytest.mark.asyncio
 async def test_transcriber_requires_api_key_for_default_api_base_url(tmp_path: Path) -> None:
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"RIFF")
@@ -358,6 +373,33 @@ async def test_transcriber_requires_api_key_for_default_api_base_url(tmp_path: P
 
     assert result.is_err
     assert result.unwrap_err() == "Missing API key. Open Settings and add one."
+
+
+@pytest.mark.asyncio
+async def test_network_errors_log_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def fail_post(*_args: object, **_kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fail_post)
+    with caplog.at_level(logging.WARNING):
+        transcript = await OpenAITranscriber()._attempt_transcription(
+            "sample.wav",
+            b"audio",
+            AppConfig(api_key="sk-test"),
+        )
+        postprocess = await LLMPostProcessor()._attempt_postprocess(
+            {},
+            AppConfig(llm_api_key="sk-llm"),
+        )
+
+    assert transcript.is_err
+    assert postprocess.is_err
+    assert len(caplog.records) == 2
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "ConnectError" in caplog.text
 
 
 def test_describe_http_error_keeps_type_when_message_is_empty() -> None:

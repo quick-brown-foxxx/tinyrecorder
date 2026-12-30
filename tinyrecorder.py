@@ -1112,6 +1112,16 @@ def guess_audio_content_type(path: Path) -> str:
     return CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
 
 
+def build_upload_filename(name: str) -> str:
+    """Return an ASCII-only multipart filename accepted by strict providers."""
+
+    path = Path(name)
+    safe_stem = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "-_.") else "_" for ch in path.stem)
+    safe_stem = safe_stem.strip("_") or "audio"
+    suffix = "".join(ch for ch in path.suffix if ch.isascii() and (ch.isalnum() or ch == "."))
+    return f"{safe_stem}{suffix}"
+
+
 def build_tray_icon_svg(*, state: TrayIconState, color: str) -> str:
     """Build a Breeze-like monochrome microphone tray icon as SVG text."""
 
@@ -1404,7 +1414,13 @@ class OpenAITranscriber:
         headers: dict[str, str] = {}
         if config.api_key.strip():
             headers["Authorization"] = f"Bearer {config.api_key}"
-        files = {"file": (audio_name, file_bytes, guess_audio_content_type(Path(audio_name)))}
+        files = {
+            "file": (
+                build_upload_filename(audio_name),
+                file_bytes,
+                guess_audio_content_type(Path(audio_name)),
+            )
+        }
 
         try:
             async with httpx.AsyncClient(timeout=build_http_timeout(config)) as client:
@@ -1415,7 +1431,7 @@ class OpenAITranscriber:
                     files=files,
                 )
         except httpx.HTTPError as exc:
-            logger.warning("Transcription network error", exc_info=True)
+            logger.warning("Transcription network error: %s", _describe_http_error(exc))
             return Err(f"retry:Network error: {_describe_http_error(exc)}")
 
         if response.status_code == 401:
@@ -1508,7 +1524,7 @@ class LLMPostProcessor:
             async with httpx.AsyncClient(timeout=build_http_timeout(config)) as client:
                 response = await client.post(build_llm_url(config), headers=headers, json=body)
         except httpx.HTTPError as exc:
-            logger.warning("LLM post-processing network error", exc_info=True)
+            logger.warning("LLM post-processing network error: %s", _describe_http_error(exc))
             return Err(f"retry:Network error: {_describe_http_error(exc)}")
 
         if response.status_code == 401:
